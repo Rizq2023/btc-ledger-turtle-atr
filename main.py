@@ -5,24 +5,36 @@ line, 100% deterministic, standard library only, no network, no randomness.
 
 Strategy (Turtle Trading adapted to the house harness):
 - Entry: Donchian Channel breakout (close above the highest close of the
-  last 20 candles) confirmed by KAMA trend (close above a rising KAMA).
+  last 40 candles) confirmed by KAMA trend (close above a rising KAMA).
   KAMA stays quiet in sideways markets, so the 0.3% fee is not burned on
   false signals.
 - Size: inverse volatility sizing from ATR-14. pct = clamp(round(0.06 /
   atr_pct), 20, 40). Calm assets get up to 40% of holdings, wild ones the
   20% minimum the rules demand.
 - Exit: Chandelier trailing stop (close at or below the highest close since
-  entry minus 2.5 x ATR) or a KAMA trend break (close below KAMA).
-  Either exit sells 100% (the whole position).
+  entry minus 5.0 x ATR). The exit sells 100% (the whole position). (v2:
+  the KAMA trend-break exit was tested and removed — in an uptrend the
+  close dips below the lagging KAMA on ordinary pullbacks, which caused
+  whipsaw exits; each round trip costs ~0.6% in fees.)
 - Drawdown breaker: equity (BTC balance + positions at latest close, exact
-  integer math mirroring the rules) is tracked every step. If it falls 2.5%
+  integer math mirroring the rules) is tracked every step. If it falls 4%
   below its peak, every position is sold and no new entry is opened for the
   rest of the window. The score is final BTC x (1 - worst drawdown), so
   capping the drawdown is as important as growing the balance.
+- Failsafe (v5): the rules demand at least one filled trade of the bot's
+  own — an entry with none keeps 1 BTC but ranks below every entry that
+  traded and takes no prize. If no trade has filled by step 250 of 288,
+  the bot forces one buy of 20% (the minimum) on the calmest warmed-up
+  asset and sells it on the next candle, so the entry is always eligible.
+  In a normal window the bot trades long before step 250 and the failsafe
+  never fires.
 - Fill tracking: an order decided on a line fills at the open of that
   asset's next candle (t + 15 min). At most one buy is pending at a time,
   so the BTC balance check at fill time is exact. Sells are always 100%
-  (whole position).
+  (whole position). A pending buy whose asset misses its next candle is
+  stale: it is cleared (both the bot-level flag and the asset's own
+  pending record) as soon as a later line arrives, so it cannot block the
+  other assets.
 
 Prices are compared as integers (pBTC). Indicators use deterministic
 IEEE-754 floats. No clock, no randomness, no environment access.
@@ -55,6 +67,12 @@ SIZE_MAX = 40          # never risk more than 40% of holdings on one entry
 BREAKER_DD = 0.04      # 4% equity drawdown from peak parks the bot (v2: loosened
                        # from 2.5% so a normal pullback does not latch the
                        # breaker and lock the bot out of the recovery)
+FAILSAFE_STEP = 250    # (v5) step at which the 0-trade failsafe arms
+                       # (288 steps in the window; 250 leaves 38 steps to
+                       # force one buy and sell it again)
+FAILSAFE_LAST = 270    # (v5) last-resort step: from here the failsafe buys
+                       # the current asset whatever it is, so the one
+                       # forced trade is guaranteed before the window ends
 
 HOLD = {"action": "hold"}
 
@@ -72,6 +90,9 @@ class AssetState:
         self.pending = None       # None or ("buy"/"sell", t_decided, spend)
         self.entry_high = 0       # highest close since entry (Chandelier)
         self.last_t = None        # t of the most recent line for this asset
+        self.failsafe_buy = False  # True if the pending buy is a failsafe buy
+        self.failsafe_exit_at = None  # (v5) t at which a failsafe position
+                                      # is sold again (one candle after fill)
 
     def donchian_high(self):
         """Highest close of the last DONCHIAN_N closes, excluding the current."""
@@ -94,8 +115,10 @@ class LedgerBot:
         self.equity = START_PBTC
         self.worst_dd = 0.0       # worst (peak - equity) / peak seen at a step close
         self.step_t = None        # t of the current step
+        self.step_n = 0           # (v5) number of distinct steps seen so far
         self.breaker = False      # latched once equity falls BREAKER_DD off peak
         self.trades = 0           # filled orders of our own (excludes final sale)
+        self.failsafe_fired = False  # (v5) True once the failsafe buy filled
 
     # -- equity ---------------------------------------------------------
     def total_holdings(self):
@@ -118,6 +141,28 @@ class LedgerBot:
         if self.equity_peak > 0 and self.equity < self.equity_peak * (1.0 - BREAKER_DD):
             self.breaker = True
 
+    def _calmest_asset(self):
+        """(v5) Asset with the smallest ATR% among warmed-up assets.
+
+        Returns (asset, atr_pct) or None when no asset qualifies. The
+        failsafe buys the calmest asset so a forced trade in a falling
+        market loses as little as possible.
+        """
+        best = None
+        for asset, ast in self.assets.items():
+            if len(ast.closes) < WARMUP:
+                continue
+            if ast.atr is None or ast.atr <= 0:
+                continue
+            if not ast.closes:
+                continue
+            atr_pct = ast.atr / float(ast.closes[-1])
+            if atr_pct <= 0:
+                continue
+            if best is None or atr_pct < best[1]:
+                best = (asset, atr_pct)
+        return best
+
     # -- fills ----------------------------------------------------------
     def _apply_fill(self, asset, st, line):
         """Apply a pending order for this asset if its next candle arrived.
@@ -134,7 +179,12 @@ class LedgerBot:
         st.pending = None
         if not filled:
             if side == "buy":
-                self.pending_buy = None
+                # (v5) Defensive: only clear the bot-level flag when it
+                # still belongs to this asset. A late line for a stale buy
+                # must not wipe a newer pending buy another asset placed.
+                if (self.pending_buy is not None
+                        and self.pending_buy[0] == asset):
+                    self.pending_buy = None
             return
         open_px = line["open"]
         if side == "buy":
@@ -147,8 +197,16 @@ class LedgerBot:
             self.btc -= spend
             self.pos[asset] = self.pos.get(asset, 0) + qty
             st.held = True
-            st.entry_high = line["close"]
+            # (v5) Chandelier reference must not sit below the actual fill
+            # price: the entry candle's open is a price the position saw.
+            st.entry_high = max(open_px, line["close"])
             self.trades += 1
+            if st.failsafe_buy:
+                # (v5) Failsafe position: sell again on the next candle
+                # for this asset, so the forced trade is a 1-candle hold.
+                st.failsafe_exit_at = t + STEP_MS
+                st.failsafe_buy = False
+                self.failsafe_fired = True
         else:  # sell 100%: the whole position
             qty = self.pos.get(asset, 0)
             if qty <= 0:
@@ -157,6 +215,7 @@ class LedgerBot:
             self.btc += proceeds
             self.pos[asset] = 0
             st.held = False
+            st.failsafe_exit_at = None
             self.trades += 1
 
     # -- indicators -----------------------------------------------------
@@ -220,6 +279,9 @@ class LedgerBot:
         # A new step closed: record the finished step's equity first.
         if self.step_t is not None and t != self.step_t:
             self._record_step_close()
+            self.step_n += 1
+        elif self.step_t is None:
+            self.step_n = 1
         self.step_t = t
 
         # Apply this asset's pending fill (if its next candle just arrived).
@@ -239,12 +301,18 @@ class LedgerBot:
                 return {"action": "sell", "pct": 100}
             return HOLD
 
-        # --- exit: Chandelier trailing stop only (v2). The KAMA trend-break
-        # exit was removed: in an uptrend with pullbacks the close dips below
-        # the lagging KAMA on normal pullbacks, which caused whipsaw exits
-        # (each round trip costs ~0.6% in fees). The Chandelier stop alone
-        # is a cleaner trailing exit; it already caps the loss per trade.
+        # --- exit: failsafe quick sell first, then Chandelier trailing
+        # stop only (v2). The KAMA trend-break exit was removed: in an
+        # uptrend with pullbacks the close dips below the lagging KAMA on
+        # normal pullbacks, which caused whipsaw exits (each round trip
+        # costs ~0.6% in fees). The Chandelier stop alone is a cleaner
+        # trailing exit; it already caps the loss per trade.
         if st.held:
+            if st.failsafe_exit_at is not None and t >= st.failsafe_exit_at:
+                if st.pending is None:
+                    st.pending = ("sell", t, 0)
+                    return {"action": "sell", "pct": 100}
+                return HOLD
             if close_px > st.entry_high:
                 st.entry_high = close_px
             atr = st.atr if st.atr is not None else 0.0
@@ -255,6 +323,18 @@ class LedgerBot:
                     return {"action": "sell", "pct": 100}
             return HOLD
 
+        # --- (v5) stale pending buy: if the pending buy's asset missed its
+        # next candle, the buy can never fill, but the bot-level flag still
+        # blocks every other asset. Clear it (and the asset's own pending
+        # record) so the other assets can trade; the asset's late line then
+        # finds nothing pending and cannot clear a newer buy.
+        if self.pending_buy is not None and t > self.pending_buy[3] + STEP_MS:
+            _pb_asset = self.pending_buy[0]
+            _pb_st = self.assets.get(_pb_asset)
+            if _pb_st is not None:
+                _pb_st.pending = None
+            self.pending_buy = None
+
         # --- entry: FRESH Donchian breakout confirmed by a rising KAMA.
         # Fresh means the previous close did NOT already break out: after a
         # stop-out the price usually stays near the Donchian high, and
@@ -262,6 +342,29 @@ class LedgerBot:
         # needs the price to first dip back under the high, then break it.
         if self.pending_buy is not None:
             return HOLD  # one pending buy at a time, across all assets
+
+        # --- (v5) 0-trade failsafe: the rules demand at least one filled
+        # trade of the bot's own, or the entry takes no prize even at a
+        # score of 1.0. From step 250 with no trade yet, force one buy of
+        # 20% (the minimum) on the calmest warmed-up asset and sell it on
+        # the next candle. From step 270 (last resort) buy the current
+        # asset whatever it is, so the forced trade is guaranteed. In a
+        # normal window the bot trades long before step 250, so this never
+        # fires; it only exists for a window where every asset falls.
+        if (self.step_n >= FAILSAFE_STEP and self.trades == 0
+                and not self.breaker and len(st.closes) >= WARMUP
+                and st.atr is not None and st.atr > 0):
+            calmest = self._calmest_asset()
+            last_resort = self.step_n >= FAILSAFE_LAST
+            if (calmest is not None
+                    and (last_resort or calmest[0] == asset)):
+                spend = self.total_holdings() * SIZE_MIN // 100
+                if spend > 0 and spend <= self.btc:
+                    st.pending = ("buy", t, spend)
+                    st.failsafe_buy = True
+                    self.pending_buy = (asset, spend, SIZE_MIN, t)
+                    return {"action": "buy", "pct": SIZE_MIN}
+
         if len(st.closes) < WARMUP:
             return HOLD
         hi = st.donchian_high()
@@ -313,8 +416,9 @@ def main():
     final_e = bot.total_holdings()
     sys.stderr.write(
         "turtle-bot stats: trades=%d final_equity_pbtc=%d peak_pbtc=%d "
-        "worst_dd=%.6f breaker=%s\n"
-        % (bot.trades, final_e, bot.equity_peak, bot.worst_dd, bot.breaker)
+        "worst_dd=%.6f breaker=%s failsafe_fired=%s steps=%d\n"
+        % (bot.trades, final_e, bot.equity_peak, bot.worst_dd, bot.breaker,
+           bot.failsafe_fired, bot.step_n)
     )
 
 

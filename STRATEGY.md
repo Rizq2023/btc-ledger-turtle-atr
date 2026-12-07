@@ -46,6 +46,22 @@ new entry is opened for the rest of the window. This is the safety net
 for a real downtrend: it caps the score's drawdown penalty instead of
 letting the bot bleed.
 
+### Failsafe (v5) — at least one filled trade, guaranteed
+The rules demand at least one filled trade of the bot's own: an entry
+with none keeps 1 BTC but ranks below every entry that traded and takes
+no prize, even when fewer entries traded than there are prizes. In a
+window where every asset falls for three days, the Donchian breakout
+never fires and the bot would end with zero trades — eligible for
+nothing. So from step 250 of 288, if no trade has filled yet, the bot
+forces one buy of 20% (the minimum) on the calmest warmed-up asset
+(smallest ATR%) and sells it again on the next candle for that asset
+(a 1-candle hold). From step 270 it buys the current asset whatever it
+is, so the forced trade is guaranteed before the window ends. The
+forced trade costs a little in a falling market, but a small loss with
+one filled trade can still win a prize; zero trades cannot. In a
+normal window the bot trades long before step 250 and the failsafe
+never fires — the practice window is unchanged by it.
+
 ## Fills (how the bot knows what it owns)
 An order decided on a line fills at the open of that asset's next candle
 (15 minutes later). The bot records each pending order and applies the
@@ -54,6 +70,14 @@ no candle at the next step, so the order was rejected and nothing
 changed. Buys are checked against the BTC balance and a zero quantity
 rejects. Sells are always 100% (the whole position). This mirrors the
 rules exactly, so the bot's own equity estimate matches the grader's.
+
+(v5) Two fill details fixed by audit. First, a pending buy whose asset
+misses its next candle is stale: it is cleared (both the bot-level flag
+and the asset's own pending record) as soon as a later line arrives, so
+it cannot block the other assets — and a late line for that stale buy
+can no longer wipe a newer pending buy another asset placed. Second,
+when a buy fills, the Chandelier reference is the higher of the fill
+candle's open and close, so it never sits below the actual fill price.
 
 ## Parameters (fixed Turtle defaults, not fitted to the practice window)
 - KAMA: efficiency window 10, fast 2, slow 30.
@@ -66,6 +90,9 @@ rules exactly, so the bot's own equity estimate matches the grader's.
 - Sizing: pct = round(0.06 / ATR%), clamped 20–40%.
 - Breaker: 4% equity drawdown from peak.
 - Warm-up: 45 closes before any trade.
+- Failsafe (v5): arms at step 250, last resort at step 270; one forced
+  buy of 20% on the calmest warmed-up asset, sold again on the next
+  candle for that asset.
 
 ## What it deliberately does not do
 - No Freqtrade/Hummingbot-style framework: the harness is a
